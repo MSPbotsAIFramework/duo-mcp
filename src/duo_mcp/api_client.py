@@ -132,7 +132,15 @@ class DuoClient:
         auth = f"{self._ikey}:{digest.hexdigest()}"
         return "Basic " + base64.b64encode(auth.encode("utf-8")).decode("utf-8")
 
-    async def request(self, method: str, path: str, params: dict[str, Any] | None = None) -> Any:
+    async def request(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        *,
+        retry: bool = True,
+        with_metadata: bool = False,
+    ) -> Any:
         """Sign and send a single Duo Admin API request, with limited retry.
 
         `params` becomes a signed, url-encoded query string for GET/DELETE,
@@ -154,7 +162,8 @@ class DuoClient:
         client = _get_http_client()
 
         last_exc: Exception | None = None
-        for attempt in range(_MAX_RETRIES + 1):
+        max_retries = _MAX_RETRIES if retry else 0  # retry=False: sent exactly once (writes via generated tools)
+        for attempt in range(max_retries + 1):
             date = email.utils.formatdate()  # RFC 2822, UTC ("-0000" offset)
 
             if params_go_in_body:
@@ -186,16 +195,16 @@ class DuoClient:
                 )
             except httpx.RequestError as e:
                 last_exc = e
-                if attempt < _MAX_RETRIES:
+                if attempt < max_retries:
                     await asyncio.sleep(min(2**attempt, _MAX_BACKOFF_SECONDS))
                     continue
                 raise DuoError(0, f"{e or type(e).__name__}") from e
 
-            if resp.status_code in _RETRYABLE_STATUS and attempt < _MAX_RETRIES:
+            if resp.status_code in _RETRYABLE_STATUS and attempt < max_retries:
                 await asyncio.sleep(self._retry_delay(resp, attempt))
                 continue
 
-            return self._parse(resp)
+            return self._parse(resp, with_metadata)
 
         # Unreachable in practice (loop always returns or raises above), but
         # keeps type checkers happy and guards against future edits.
@@ -212,7 +221,7 @@ class DuoClient:
                 pass
         return min(2**attempt, _MAX_BACKOFF_SECONDS)
 
-    def _parse(self, resp: httpx.Response) -> Any:
+    def _parse(self, resp: httpx.Response, with_metadata: bool = False) -> Any:
         try:
             data = resp.json()
         except ValueError:
@@ -229,5 +238,44 @@ class DuoClient:
             raise DuoError(resp.status_code, str(msg))
 
         if isinstance(data, dict) and "response" in data:
+            if with_metadata and data.get("metadata") is not None:
+                return {"response": data["response"], "metadata": data["metadata"]}  # keeps next_offset for paging
             return data["response"]
         return data
+
+
+_SECRET_KEYS = {"secret_key", "skey", "client_secret"}
+
+
+def _redact_secrets(o: Any) -> Any:
+    """Secret keys (e.g. returned by create/modify integration) never reach the model context."""
+    if isinstance(o, dict):
+        return {k: ("[redacted]" if k in _SECRET_KEYS and v else _redact_secrets(v)) for k, v in o.items()}
+    if isinstance(o, list):
+        return [_redact_secrets(x) for x in o]
+    return o
+
+
+# Methods whose parameters Duo takes in the JSON body (see _METHODS_WITH_BODY_PARAMS); the rest use the signed query string.
+
+
+class GeneratedClient:
+    """Adapter for spec-generated tools (tools/generated.py): one generic signed request.
+
+    Parameters follow Duo's rule: POST/PUT/PATCH send path-independent params as the JSON body
+    (the generated tools pass them in `body`), GET/DELETE as the signed query string. Only GET is
+    retried (429/5xx/network); every other method is sent exactly once, so a write never runs twice.
+    """
+
+    def __init__(self, client: "DuoClient") -> None:
+        self._client = client
+
+    async def request(self, method: str, path: str, *, params=None, json_body=None, headers=None, **_unused: Any) -> Any:
+        if not path.startswith("/"):
+            raise DuoError(400, "Invalid path")
+        method = method.upper()
+        merged: dict[str, Any] = {k: v for k, v in (params or {}).items() if v is not None}
+        if method in _METHODS_WITH_BODY_PARAMS and isinstance(json_body, dict):
+            merged.update({k: v for k, v in json_body.items() if v is not None})
+        data = await self._client.request(method, path, merged, retry=(method == "GET"), with_metadata=True)
+        return _redact_secrets(data)
