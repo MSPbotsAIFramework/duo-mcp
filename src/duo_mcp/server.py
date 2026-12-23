@@ -7,7 +7,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from .api_client import DuoClient
+from .api_client import DuoClient, GeneratedClient
 from .config import Settings
 
 # Per-request credential isolation via contextvars.
@@ -76,7 +76,7 @@ class GatewayTokenMiddleware:
             _gateway_creds_var.reset(ctx_token)
 
 
-def create_mcp_server(settings: Settings) -> FastMCP:
+def create_mcp_server(settings: Settings, check_grant=None) -> FastMCP:
     """Build the FastMCP server instance and register all Duo tools."""
     # DNS-rebinding protection is a browser-oriented safeguard that rejects
     # non-localhost Host headers with 421. Disable it so the server works
@@ -139,5 +139,15 @@ def create_mcp_server(settings: Settings) -> FastMCP:
         webauthn_credentials,
     ):
         mod.register(mcp, client_factory)
+
+    # Spec-generated tools: every one (reads included) is off by default and is only
+    # registered when the server supplies check_grant (explicit-grant gate).
+    from .tools import generated
+
+    def generated_factory():
+        client = client_factory()
+        return None if client is None else GeneratedClient(client)
+
+    generated.register(mcp, generated_factory, check_grant=check_grant)
 
     return mcp
