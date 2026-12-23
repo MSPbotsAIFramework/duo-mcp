@@ -1,5 +1,12 @@
 """Generated from the vendor OpenAPI spec by t725 gen_tools.py. Do not edit by hand."""
 SPEC_VERSION = 'docs-2026-12-21'
+# No live Duo account has called these tools yet; their descriptions say so. Set to False once they have been tested.
+UNTESTED = True
+# Response keys never returned, whichever tool brought them: secret keys, activation links, barcodes and codes, enrollment links,
+# passcodes, access codes and remember-me tokens. Duo shows them once, and they let whoever holds them sign in or take over an account.
+DROP_FIELDS = ('secret_key', 'skey', 'client_secret', 'secret', 'totp_secret', 'password', 'passcode', 'passcodes', 'access_code',
+               'activation_url', 'activation_barcode', 'activation_code', 'activation_msg', 'activation_link', 'enroll_portal_url',
+               'trusted_device_token', 'bypass_code')
 OPS = [{'name': 'duo_retrieve_subaccounts',
   'method': 'POST',
   'path': '/accounts/v1/account/list',
@@ -3981,7 +3988,7 @@ OPS = [{'name': 'duo_retrieve_subaccounts',
   'method': 'POST',
   'path': '/admin/v1/logo',
   'cls': 'write',
-  'summary': 'Modify Logo. Returns the custom logo displayed in the Duo authentication prompt and Duo Mobile. This logo is sent to devices '
+  'summary': 'Modify Logo. Sets the custom logo displayed in the Duo authentication prompt and Duo Mobile. This logo is sent to devices '
              'when they enroll with the mobile app. Currently enrolled devices must be re-activated to receive the new logo. Requires '
              '"Grant settings" API permission. This logo customization is superseded by Custom Branding for Duo Premier, Advantage, and '
              'Essen…',
@@ -4282,7 +4289,7 @@ OPS = [{'name': 'duo_retrieve_subaccounts',
  {'name': 'duo_auth_enroll_status',
   'method': 'POST',
   'path': '/auth/v2/enroll_status',
-  'cls': 'write',
+  'cls': 'restricted_read',
   'summary': '/enroll_status. The /enroll_status endpoint checks whether a user has completed enrollment. This endpoint may be limited by '
              'an effective new user policy. For example, if an Auth API application has an effective "New user policy" set to Block '
              'access, you will not be able to use this enrollment endpoint and will receive a deny response instead of an enrollment link.',

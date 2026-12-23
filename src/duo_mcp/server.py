@@ -142,12 +142,12 @@ def create_mcp_server(settings: Settings, check_grant=None) -> FastMCP:
 
     # Spec-generated tools: every one (reads included) is off by default and is only
     # registered when the server supplies check_grant (explicit-grant gate).
-    from .tools import generated
+    from .tools import generated, generated_shape
 
     def generated_factory():
         client = client_factory()
         return None if client is None else GeneratedClient(client)
 
-    generated.register(mcp, generated_factory, check_grant=check_grant)
+    generated.register(mcp, generated_factory, check_grant=check_grant, shape=generated_shape.shape)
 
     return mcp
