@@ -78,6 +78,34 @@ class DuoError(Exception):
         return error_envelope(code, self.message, retryable)
 
 
+class DuoWriteError(DuoError):
+    """A failed change made by a generated tool.
+
+    refused: Duo is known not to have changed anything (a refusal, a 429, or a request that was never sent).
+    A failed change is never reported as retryable, except a 429, which means it was not carried out.
+    """
+
+    def __init__(self, status_code: int, message: str, *, refused: bool):
+        super().__init__(status_code, message)
+        self.refused = refused
+        self.retryable = status_code == 429
+
+    def to_envelope(self) -> str:
+        return error_envelope(_classify(self.status_code)[0], self.message, self.retryable)
+
+
+_UNKNOWN = (
+    "Result unknown: {what}. The change may already have been carried out. "
+    "Check in Duo first; do not run it again before that."
+)
+_RATE_LIMITED = "Not carried out: Duo is rate limiting. Wait a moment, then send it again."
+_NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
+def _unknown(status_code: int, what: str) -> DuoWriteError:
+    return DuoWriteError(status_code, _UNKNOWN.format(what=what), refused=False)
+
+
 def _canon_params(params: dict[str, Any]) -> str:
     """Canonical query-string form of params, per Duo's OAuth1.0-style
     percent-encoding (safe='~') and lexicographic (key, value) sort."""
@@ -132,7 +160,16 @@ class DuoClient:
         auth = f"{self._ikey}:{digest.hexdigest()}"
         return "Basic " + base64.b64encode(auth.encode("utf-8")).decode("utf-8")
 
-    async def request(self, method: str, path: str, params: dict[str, Any] | None = None) -> Any:
+    async def request(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        *,
+        retry: bool = True,
+        with_metadata: bool = False,
+        write: bool = False,
+    ) -> Any:
         """Sign and send a single Duo Admin API request, with limited retry.
 
         `params` becomes a signed, url-encoded query string for GET/DELETE,
@@ -154,7 +191,8 @@ class DuoClient:
         client = _get_http_client()
 
         last_exc: Exception | None = None
-        for attempt in range(_MAX_RETRIES + 1):
+        max_retries = _MAX_RETRIES if retry and not write else 0  # retry=False or write=True: sent exactly once
+        for attempt in range(max_retries + 1):
             date = email.utils.formatdate()  # RFC 2822, UTC ("-0000" offset)
 
             if params_go_in_body:
@@ -183,19 +221,26 @@ class DuoClient:
                     url,
                     headers=headers,
                     content=body if params_go_in_body else None,
+                    **({"follow_redirects": False} if write else {}),  # a change is sent once, never to a redirect target
                 )
             except httpx.RequestError as e:
+                if write:
+                    if isinstance(e, _NOT_SENT):
+                        raise DuoWriteError(0, "Could not connect to Duo. The request was not sent.", refused=True) from e
+                    raise _unknown(0, "Duo did not answer") from e
                 last_exc = e
-                if attempt < _MAX_RETRIES:
+                if attempt < max_retries:
                     await asyncio.sleep(min(2**attempt, _MAX_BACKOFF_SECONDS))
                     continue
                 raise DuoError(0, f"{e or type(e).__name__}") from e
 
-            if resp.status_code in _RETRYABLE_STATUS and attempt < _MAX_RETRIES:
+            if resp.status_code in _RETRYABLE_STATUS and attempt < max_retries:
                 await asyncio.sleep(self._retry_delay(resp, attempt))
                 continue
 
-            return self._parse(resp)
+            if write:
+                return self._parse_write(resp)
+            return self._parse(resp, with_metadata)
 
         # Unreachable in practice (loop always returns or raises above), but
         # keeps type checkers happy and guards against future edits.
@@ -212,7 +257,32 @@ class DuoClient:
                 pass
         return min(2**attempt, _MAX_BACKOFF_SECONDS)
 
-    def _parse(self, resp: httpx.Response) -> Any:
+    def _parse_write(self, resp: httpx.Response) -> Any:
+        """Only a clear 200 {"stat": "OK"} confirms a change; anything else is a refusal or an unknown result."""
+        status = resp.status_code
+        try:
+            data = resp.json()
+        except ValueError:
+            data = None
+        if status == 429:
+            raise DuoWriteError(429, _RATE_LIMITED, refused=True)
+        if status >= 500 or status == 408 or 201 <= status < 400:
+            detail = f" ({str(data.get('message'))[:200]})" if isinstance(data, dict) and data.get("message") else ""
+            raise _unknown(status, f"Duo answered HTTP {status}{detail}")
+        if status != 200 or (isinstance(data, dict) and data.get("stat") == "FAIL"):
+            if isinstance(data, dict):
+                msg = str(data.get("message") or f"HTTP {status}")
+                if data.get("message_detail"):
+                    msg = f"{msg} ({data['message_detail']})"
+            else:
+                msg = resp.text[:300] or f"HTTP {status}"
+            raise DuoWriteError(status if status != 200 else 400, msg, refused=True)
+        if not isinstance(data, dict) or data.get("stat") != "OK":
+            raise _unknown(status, "Duo's answer was not a clear confirmation")
+        response = data.get("response")
+        return {"ok": True} if response in (None, "", [], {}) else response
+
+    def _parse(self, resp: httpx.Response, with_metadata: bool = False) -> Any:
         try:
             data = resp.json()
         except ValueError:
@@ -220,7 +290,7 @@ class DuoClient:
 
         if resp.status_code != 200 or (isinstance(data, dict) and data.get("stat") == "FAIL"):
             if isinstance(data, dict):
-                msg = data.get("message") or str(data)
+                msg = data.get("message") or f"HTTP {resp.status_code}"
                 detail = data.get("message_detail")
                 if detail:
                     msg = f"{msg} ({detail})"
@@ -229,5 +299,48 @@ class DuoClient:
             raise DuoError(resp.status_code, str(msg))
 
         if isinstance(data, dict) and "response" in data:
+            if with_metadata and data.get("metadata") is not None:
+                return {"response": data["response"], "metadata": data["metadata"]}  # keeps next_offset for paging
             return data["response"]
         return data
+
+
+_SECRET_KEYS = {"secret_key", "skey", "client_secret"}
+
+
+def _redact_secrets(o: Any) -> Any:
+    """Secret keys (e.g. returned by create/modify integration) never reach the model context."""
+    if isinstance(o, dict):
+        return {k: ("[redacted]" if k in _SECRET_KEYS and v else _redact_secrets(v)) for k, v in o.items()}
+    if isinstance(o, list):
+        return [_redact_secrets(x) for x in o]
+    return o
+
+
+# Methods whose parameters Duo takes in the JSON body (see _METHODS_WITH_BODY_PARAMS); the rest use the signed query string.
+
+
+class GeneratedClient:
+    """Adapter for spec-generated tools (tools/generated.py): one generic signed request.
+
+    Parameters follow Duo's rule: POST/PUT/PATCH send path-independent params as the JSON body
+    (the generated tools pass them in `body`), GET/DELETE as the signed query string. Only GET is
+    retried (429/5xx/network); every other method is sent exactly once, so a write never runs twice. A change
+    (strict_write) is also sent without following redirects, and only a clear {"stat": "OK"} answer confirms it.
+    """
+
+    def __init__(self, client: "DuoClient") -> None:
+        self._client = client
+
+    async def request(self, method: str, path: str, *, params=None, json_body=None, headers=None,
+                      strict_write: bool = False, plain_secret: bool = False, **_unused: Any) -> Any:
+        if not path.startswith("/"):
+            raise DuoError(400, "Invalid path")
+        method = method.upper()
+        merged: dict[str, Any] = {k: v for k, v in (params or {}).items() if v is not None}
+        if method in _METHODS_WITH_BODY_PARAMS and isinstance(json_body, dict):
+            merged.update({k: v for k, v in json_body.items() if v is not None})
+        # strict_write is set for every tool that changes data: sent once, no redirects, only a clear answer confirms it.
+        # Only GET is retried (429/5xx/network).
+        data = await self._client.request(method, path, merged, retry=(method == "GET"), with_metadata=True, write=strict_write)
+        return data if plain_secret else _redact_secrets(data)  # only the tools made to hand out a secret keep it
