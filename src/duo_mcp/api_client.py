@@ -271,7 +271,7 @@ class DuoClient:
             raise _unknown(status, f"Duo answered HTTP {status}{detail}")
         if status != 200 or (isinstance(data, dict) and data.get("stat") == "FAIL"):
             if isinstance(data, dict):
-                msg = str(data.get("message") or data)
+                msg = str(data.get("message") or f"HTTP {status}")
                 if data.get("message_detail"):
                     msg = f"{msg} ({data['message_detail']})"
             else:
@@ -290,7 +290,7 @@ class DuoClient:
 
         if resp.status_code != 200 or (isinstance(data, dict) and data.get("stat") == "FAIL"):
             if isinstance(data, dict):
-                msg = data.get("message") or str(data)
+                msg = data.get("message") or f"HTTP {resp.status_code}"
                 detail = data.get("message_detail")
                 if detail:
                     msg = f"{msg} ({detail})"
@@ -333,7 +333,7 @@ class GeneratedClient:
         self._client = client
 
     async def request(self, method: str, path: str, *, params=None, json_body=None, headers=None,
-                      strict_write: bool = False, **_unused: Any) -> Any:
+                      strict_write: bool = False, plain_secret: bool = False, **_unused: Any) -> Any:
         if not path.startswith("/"):
             raise DuoError(400, "Invalid path")
         method = method.upper()
@@ -343,4 +343,4 @@ class GeneratedClient:
         # strict_write is set for every tool that changes data: sent once, no redirects, only a clear answer confirms it.
         # Only GET is retried (429/5xx/network).
         data = await self._client.request(method, path, merged, retry=(method == "GET"), with_metadata=True, write=strict_write)
-        return _redact_secrets(data)
+        return data if plain_secret else _redact_secrets(data)  # only the tools made to hand out a secret keep it

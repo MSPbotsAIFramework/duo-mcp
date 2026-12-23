@@ -61,14 +61,52 @@ async def _run(name, **extra):
     return "\n".join(c.text for c in content)
 
 
-def test_served_classes_unchanged_and_not_widened():
-    assert G.SERVED == ("read",)
+def test_all_four_classes_are_served():
+    assert G.SERVED == ("read", "restricted_read", "write", "high_risk")
 
 
-def test_secret_endpoints_are_not_offered():
-    for o in OPS:
-        assert "/skey" not in o["path"] and "client_secret" not in o["path"], o["name"]
-        assert not (o["method"] == "POST" and o["path"].endswith("/bypass_codes")), o["name"]
+PLAIN = sorted(generated_notes.PLAIN_SECRET_TOOLS)
+
+
+def test_secret_tools_are_registered_and_the_rest_of_the_list_is_empty():
+    assert len(PLAIN) == 10 and not generated_notes.NEVER_SERVED and not G.NEVER_SERVED
+    for name in PLAIN:
+        assert name in BY and APP._tool_manager.get_tool(name).meta["requiresExplicitGrant"] is True
+
+
+@pytest.mark.parametrize("name", PLAIN)
+def test_secret_tool_says_it_returns_a_secret_first(name):
+    tool = APP._tool_manager.get_tool(name)
+    assert tool.description.startswith("Returns a password / secret in plain text"), tool.description
+    assert "[not yet tested with a live account]" in tool.description
+    if BY[name]["cls"] == "high_risk":
+        assert tool.annotations.readOnlyHint is False
+    else:
+        assert tool.annotations.readOnlyHint is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", PLAIN)
+async def test_secret_tool_returns_the_secret_only_in_its_own_answer(name):
+    HANDLER["fn"] = lambda req: httpx.Response(200, json={"stat": "OK", "response": {"client_secret": "SEKRET-1", "skey": "SEKRET-2", "codes": ["123456"]}})
+    text = await _run(name)
+    assert "SEKRET-1" in text and "SEKRET-2" in text and "123456" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", PLAIN)
+async def test_secret_never_appears_in_an_error(name):
+    for st in (400, 500):
+        HANDLER["fn"] = lambda req, st=st: httpx.Response(st, json={"stat": "FAIL", "message": "no", "response": {"client_secret": "SEKRET-1"}})
+        assert "SEKRET-1" not in await _run(name)
+
+
+@pytest.mark.asyncio
+async def test_ordinary_tools_still_withhold_what_the_secret_tools_return():
+    HANDLER["fn"] = lambda req: httpx.Response(200, json={"stat": "OK", "response": {"integration_key": "DI1", "name": "keep", "skey": "SEKRET-2", "client_secret": "SEKRET-1"}})
+    for name in ("duo_retrieve_integration_by_integration_key", "duo_modify_integration"):
+        text = await _run(name)
+        assert "SEKRET" not in text and "keep" in text
 
 
 @pytest.mark.parametrize("op", CHANGES, ids=lambda o: o["name"])
@@ -84,7 +122,7 @@ def test_description_marks_untested_and_effects(op):
     assert "[not yet tested with a live account]" in tool.description
     if op["cls"] in ("write", "high_risk"):
         assert generated_notes.EFFECTS[op["name"]] in tool.description
-        assert "changes data in the vendor account" in tool.description
+        assert "[write: changes data]" in tool.description or "[high risk:" in tool.description
     assert tool.meta["requiresExplicitGrant"] is True
 
 
@@ -214,7 +252,7 @@ def test_no_read_parameter_can_ask_for_or_filter_on_a_withheld_field():
 
 def test_class_counts():
     n = {c: sum(o["cls"] == c for o in OPS) for c in ALL}
-    assert n == {"read": 21, "restricted_read": 64, "write": 15, "high_risk": 78}, n
+    assert n == {"read": 21, "restricted_read": 69, "write": 15, "high_risk": 83}, n
     assert sum(o["method"] == "DELETE" for o in OPS) == 25
 
 
@@ -242,3 +280,19 @@ async def test_read_post_is_not_called_a_change():
     HANDLER["fn"] = lambda req: httpx.Response(500, json={"stat": "FAIL", "message": "down"})
     out = json.loads(await _run("duo_retrieve_subaccounts"))
     assert "may already" not in out["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_odd_key_spellings_and_padded_json_text_are_withheld():
+    rows = {"integration_key": "DI1", "name": "keep", "clientSecret": "S1", "client-secret": "S2", "secretKey": "S3",
+            "note": ' {"skey":"S4"}', "n2": '\n[{"skey":"S5"}]'}
+    HANDLER["fn"] = lambda req: httpx.Response(200, json={"stat": "OK", "response": rows})
+    text = await _run("duo_retrieve_integration_by_integration_key")
+    assert "keep" in text and not any(f"S{i}" in text for i in range(1, 6)), text
+
+
+@pytest.mark.asyncio
+async def test_error_without_message_does_not_echo_the_body():
+    HANDLER["fn"] = lambda req: httpx.Response(400, json={"stat": "FAIL", "response": {"client_secret": "SEKRET-1"}})
+    assert "SEKRET-1" not in await _run("duo_retrieve_secret_key")
+    assert "SEKRET-1" not in await _run("duo_reset_client_secret_for_an_oidc_integration")

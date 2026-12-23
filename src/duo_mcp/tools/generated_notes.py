@@ -5,7 +5,7 @@ Appended to the tool description by generated.py. Written against Duo's public A
 
 _GONE = "Duo answers 200 even when the target does not exist."
 _ID = "The answer holds the new record; keep its id."
-_SECRET = "Secret values in the answer (secret keys, activation links and codes, passcodes) are withheld; they can only be read in the Duo Admin Panel."
+_SECRET = "Secret values in the answer (secret keys, activation links and codes, passcodes) are withheld here (an integration's secret key can be read with duo_retrieve_secret_key; the rest only in the Duo Admin Panel)."
 _PEOPLE = "Returns people's data (names, emails, phone numbers)."
 _AUTH = "Uses the Auth API: the credentials must belong to an Auth API application, not an Admin API one."
 _BULK = "Duo checks the request as a whole; read the answer, do not send the whole request again."
@@ -63,7 +63,7 @@ EFFECTS = {
     "duo_delete_shared_device_authentication_configuration": "Deletes the shared device authentication configuration. Recoverable only by creating a new one (new key).",
     "duo_delete_bypass_code": "Deletes the bypass code; the user can no longer sign in with it. NOT recoverable (the code value is unknown to this server).",
     # ---- integrations (applications)
-    "duo_create_integration": "Changes: creates an application integration; Duo makes its keys. " + _SECRET + " Because of that the secret key of a new integration cannot be read through this server; reset or read it in the Admin Panel. Undo: duo_delete_integration. " + _ID,
+    "duo_create_integration": "Changes: creates an application integration; Duo makes its keys. " + _SECRET + " The secret key is withheld here; read it with duo_retrieve_secret_key. Undo: duo_delete_integration. " + _ID,
     "duo_modify_integration": "Changes: name, notes, greeting, group access, policy or (Admin API integrations) permissions of one integration. Passing reset_secret_key invalidates the old secret key at once and breaks everything that uses it; the new key is withheld. Other fields: send the old values to undo.",
     "duo_delete_integration": "Deletes the integration; every application using its keys stops authenticating. NOT recoverable through this API.",
     "duo_create_integration_legacy_v2": "Changes: creates an application integration (legacy v2). " + _SECRET + " Undo: duo_delete_integration_legacy_v2. " + _ID,
@@ -148,3 +148,47 @@ EFFECTS = {
     "duo_retrieve_registered_devices": "Returns registered devices with their owners.",
     "duo_retrieve_blocked_devices": "Returns blocked devices with their owners.",
 }
+
+# changes go through the strict client path: sent once, no redirects, only a clear {"stat": "OK"} confirms
+WRITE_KWARGS = {"strict_write": True}
+
+NEVER_SERVED = frozenset()
+
+# Tools that return a secret in plain text. Only their own answer carries it; every other tool withholds these fields.
+PLAIN_SECRET_TOOLS = frozenset({
+    "duo_create_bypass_codes_for_user", "duo_retrieve_secret_key",
+    "duo_retrieve_client_secret_for_an_oauth_integration", "duo_reset_client_secret_for_an_oauth_integration",
+    "duo_retrieve_client_secret_for_an_oidc_integration", "duo_reset_client_secret_for_an_oidc_integration",
+    "duo_retrieve_client_secret_for_an_oauth_integration_legacy_v2", "duo_reset_client_secret_for_an_oauth_integration_legacy_v2",
+    "duo_retrieve_client_secret_for_an_oidc_integration_legacy_v2", "duo_reset_client_secret_for_an_oidc_integration_legacy_v2",
+})
+
+_WHAT = {
+    "duo_create_bypass_codes_for_user": "the new bypass codes of a user (each lets that person sign in without a second factor). Makes new codes and, unless preserve_existing is true, deletes the user's existing ones",
+    "duo_retrieve_secret_key": "the secret key (skey) of one application integration. Nothing is changed",
+    "duo_retrieve_client_secret_for_an_oauth_integration": "the client secret of one OAuth client-credentials integration. Nothing is changed",
+    "duo_reset_client_secret_for_an_oauth_integration": "the new client secret of one OAuth client-credentials integration. Resets it, so the old secret stops working at once",
+    "duo_retrieve_client_secret_for_an_oidc_integration": "the client secret of one OIDC integration. Nothing is changed",
+    "duo_reset_client_secret_for_an_oidc_integration": "the new client secret of one OIDC integration. Resets it, so the old secret stops working at once",
+}
+_WHAT.update({k + "_legacy_v2": v + " (legacy v2 endpoint)" for k, v in list(_WHAT.items()) if k != "duo_create_bypass_codes_for_user" and k != "duo_retrieve_secret_key"})
+
+
+def describe(op):
+    what = _WHAT.get(op["name"])
+    if what:
+        return "Returns a password / secret in plain text: " + what + "."
+    return op["summary"]
+
+
+EFFECTS.update({
+    "duo_create_bypass_codes_for_user": "Undo: duo_delete_bypass_code for each new code; deleted old codes cannot be brought back. The codes are shown only in this answer and not stored by this server. Duo adds a new batch each call, so do not repeat it before checking.",
+    "duo_retrieve_secret_key": "Needs the 'Grant applications' permission; does not work for SSO integrations. The key is not logged or kept by this server.",
+    "duo_reset_client_secret_for_an_oauth_integration": "Not undoable. Everything using the old secret breaks until it gets the new one, which is shown only in this answer.",
+    "duo_reset_client_secret_for_an_oidc_integration": "Not undoable. Everything using the old secret breaks until it gets the new one, which is shown only in this answer.",
+    "duo_reset_client_secret_for_an_oauth_integration_legacy_v2": "Not undoable. Everything using the old secret breaks until it gets the new one, which is shown only in this answer.",
+    "duo_reset_client_secret_for_an_oidc_integration_legacy_v2": "Not undoable. Everything using the old secret breaks until it gets the new one, which is shown only in this answer.",
+    **{k: "Needs the 'Grant applications' permission. The secret is not logged or kept by this server." for k in (
+        "duo_retrieve_client_secret_for_an_oauth_integration", "duo_retrieve_client_secret_for_an_oidc_integration",
+        "duo_retrieve_client_secret_for_an_oauth_integration_legacy_v2", "duo_retrieve_client_secret_for_an_oidc_integration_legacy_v2")},
+})

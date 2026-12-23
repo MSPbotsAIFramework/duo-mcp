@@ -27,7 +27,7 @@ def _rows(data: Any) -> list | None:
 
 
 def shape(op: dict, kw: dict, data: Any) -> str | None:
-    if op["cls"] in ("write", "high_risk") or not isinstance(data, (dict, list)):
+    if op["cls"] in ("write", "high_risk") or op["name"] in G.PLAIN_SECRET_TOOLS or not isinstance(data, (dict, list)):
         return None
     names = {p["py"] for p in op["params"]}
     rows = _rows(data)
